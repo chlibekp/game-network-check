@@ -1,0 +1,140 @@
+name: Build & Release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: gnc
+
+jobs:
+  test:
+    name: Test · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests (includes real UDP/TCP loopback sessions)
+        run: cargo test --locked --release
+
+  build:
+    name: Build · ${{ matrix.target }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,  archive: tar.gz }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest,  archive: tar.gz, cross: true }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest, archive: zip }
+          - { target: aarch64-pc-windows-msvc,    os: windows-latest, archive: zip }
+          - { target: x86_64-apple-darwin,        os: macos-latest,   archive: tar.gz }
+          - { target: aarch64-apple-darwin,       os: macos-latest,   archive: tar.gz }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Smoke test
+        if: "!matrix.cross && matrix.target != 'aarch64-pc-windows-msvc' && matrix.target != 'x86_64-apple-darwin'"
+        shell: bash
+        run: |
+          EXE=target/${{ matrix.target }}/release/${{ env.BIN }}
+          "$EXE" --version
+          "$EXE" games --no-color > /dev/null
+          "$EXE" local -g cs2 -s gameplay -d 3s -q --no-color --json smoke.json
+          test -s smoke.json
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VERSION="$(git rev-parse --short HEAD)"; fi
+          NAME="${{ env.BIN }}-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$NAME"
+          EXT=""
+          if [[ "${{ matrix.target }}" == *windows* ]]; then EXT=".exe"; fi
+          cp "target/${{ matrix.target }}/release/${{ env.BIN }}${EXT}" "dist/$NAME/"
+          cp README.md LICENSE "dist/$NAME/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "$NAME.zip" "$NAME" > /dev/null
+            FILE="$NAME.zip"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+            FILE="$NAME.tar.gz"
+          fi
+          if command -v sha256sum > /dev/null; then sha256sum "$FILE" > "$FILE.sha256"; else shasum -a 256 "$FILE" > "$FILE.sha256"; fi
+          rm -rf "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combined checksums
+        run: cd dist && cat *.sha256 > SHA256SUMS.txt && ls -la
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
