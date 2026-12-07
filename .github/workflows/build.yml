@@ -10,18 +10,23 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch cancels the older, still-running workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   CARGO_TERM_COLOR: always
-  BIN: gnc
 
 jobs:
   test:
     name: Test · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,37 +45,31 @@ jobs:
     name: Build · ${{ matrix.target }}
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,  archive: tar.gz }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest,  archive: tar.gz, cross: true }
-          - { target: x86_64-pc-windows-msvc,     os: windows-latest, archive: zip }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest, archive: zip, smoke: true }
           - { target: aarch64-pc-windows-msvc,    os: windows-latest, archive: zip }
-          - { target: x86_64-apple-darwin,        os: macos-latest,   archive: tar.gz }
-          - { target: aarch64-apple-darwin,       os: macos-latest,   archive: tar.gz }
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@v2
         with:
           tool: cross
-
       - name: Build
         shell: bash
         run: |
@@ -79,52 +78,68 @@ jobs:
           else
             cargo build --release --locked --target ${{ matrix.target }}
           fi
-
       - name: Smoke test
-        if: "!matrix.cross && matrix.target != 'aarch64-pc-windows-msvc' && matrix.target != 'x86_64-apple-darwin'"
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.smoke
         shell: bash
         run: |
-          EXE=target/${{ matrix.target }}/release/${{ env.BIN }}
+          EXE=target/${{ matrix.target }}/release/gnc
           "$EXE" --version
           "$EXE" games --no-color > /dev/null
           "$EXE" local -g cs2 -s gameplay -d 3s -q --no-color --json smoke.json
           test -s smoke.json
-
       - name: Package
-        id: package
         shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then VERSION="$(git rev-parse --short HEAD)"; fi
-          NAME="${{ env.BIN }}-${VERSION}-${{ matrix.target }}"
-          mkdir -p "dist/$NAME"
-          EXT=""
-          if [[ "${{ matrix.target }}" == *windows* ]]; then EXT=".exe"; fi
-          cp "target/${{ matrix.target }}/release/${{ env.BIN }}${EXT}" "dist/$NAME/"
-          cp README.md LICENSE "dist/$NAME/"
-          cd dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a -tzip "$NAME.zip" "$NAME" > /dev/null
-            FILE="$NAME.zip"
-          else
-            tar -czf "$NAME.tar.gz" "$NAME"
-            FILE="$NAME.tar.gz"
-          fi
-          if command -v sha256sum > /dev/null; then sha256sum "$FILE" > "$FILE.sha256"; else shasum -a 256 "$FILE" > "$FILE.sha256"; fi
-          rm -rf "$NAME"
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-
+        run: .github/scripts/package.sh ${{ matrix.target }} ${{ matrix.archive }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.name }}
+          name: gnc-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # macOS runners are a scarce shared pool and often queue for a while, so everything
+  # macOS-related happens in ONE job that nothing else waits on: tests, then both
+  # architectures (Apple Silicon natively, Intel cross-compiled on the same runner).
+  macos:
+    name: macOS · test + build (arm64 & x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests (includes real UDP/TCP loopback sessions)
+        run: cargo test --locked --release
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Smoke test
+        run: |
+          EXE=target/aarch64-apple-darwin/release/gnc
+          "$EXE" --version
+          "$EXE" local -g cs2 -s gameplay -d 3s -q --no-color --json smoke.json
+          test -s smoke.json
+      - name: Package
+        run: |
+          .github/scripts/package.sh aarch64-apple-darwin tar.gz
+          .github/scripts/package.sh x86_64-apple-darwin tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gnc-macos
           path: dist/*
           if-no-files-found: error
 
   release:
     name: Publish GitHub release
-    needs: build
+    needs: [build, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

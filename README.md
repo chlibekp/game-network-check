@@ -206,13 +206,15 @@ applies to all sessions: `loss=<%>`, `burst=<avg burst length>`, `delay=<ms>`, `
 
 `.github/workflows/build.yml` runs on every push and pull request:
 
-1. **Test** on Linux, Windows and macOS: `cargo fmt --check`, `clippy -D warnings`, and the test suite,
+1. **Test** on Linux and Windows: `cargo fmt --check`, `clippy -D warnings`, and the test suite,
    which includes real UDP and TCP loopback sessions with emulated loss.
-2. **Build** release binaries for Windows (x64, ARM64), macOS (Apple Silicon, Intel) and Linux
-   (static musl x64, ARM64), smoke-test them, and upload them as workflow artifacts (archives +
-   SHA-256).
-3. **Release**: pushing a tag like `v0.1.0` also publishes a GitHub Release with all archives and a
-   combined `SHA256SUMS.txt`.
+2. **Build** release binaries for Windows (x64, ARM64) and Linux (static musl x64, ARM64),
+   smoke-test them, and upload them as workflow artifacts (archives + SHA-256).
+3. **macOS** runs as a single independent job (GitHub's macOS runners often queue): tests, then
+   Apple Silicon and Intel binaries. Nothing else waits for it, so a slow macOS queue never holds up
+   the Windows/Linux binaries.
+4. **Release**: pushing a tag like `v0.1.0` publishes a GitHub Release with all archives and a
+   combined `SHA256SUMS.txt` once every build (including macOS) is done.
 
 ```bash
 git tag v0.1.0
